@@ -4,8 +4,9 @@ Canonical repo: `cesar-andress/hospital-transfer-integrity` (public).
 Fork it, clone **your** fork, open PRs to `main`.
 
 1. Read [`architecture/BOUNDARY.md`](architecture/BOUNDARY.md) once.  
-2. Comment `ACK` on issue **B0**.  
-3. Work only in your package (`saas/` or `api/`) unless the issue is `track:joint`.
+2. Read the MVP section of [`project/ISSUES.md`](project/ISSUES.md): it is the binding checklist until 2026-12-31.
+3. Comment `ACK` on issue **B0**, adding in five lines max what crosses the boundary, what does not, and what the SaaS does when the IVS does not answer.  
+4. Work only in your package (`saas/` or `api/`) unless the issue is `track:joint`.
 
 ## Alessa (`api/`)
 
@@ -48,9 +49,9 @@ docker compose up --build
 
 Needs: Python **3.10+** (3.12 preferred), `make`, Docker for the full stack, Postgres for acceptance tests (or `TEST_SKIP_DB=1` while iterating on unit work).
 
-## Joint later
+## Joint (MVP)
 
-Issue **J1**: one script using both packages, no shared DB.  
+Issue **J1**: `make demo-mvp` from the repo root, using both packages, no shared DB, no mocks. Tutor runs it from a clean clone on 2026-12-30.  
 Compose hint: root `docker-compose.joint.yml` + `INTEGRITY_API_BASE_URL` pointing at `api:8090`.
 
 ## Rules
