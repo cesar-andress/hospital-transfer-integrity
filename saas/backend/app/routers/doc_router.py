@@ -22,7 +22,10 @@ from pydantic import BaseModel
 from app.auth.middleware import get_current_tenant_user
 from app.database import STORAGE_BASE_PATH, get_db, log_audit
 from app.email_utils import send_transfer_email
-from app.integrity_client import register_baseline_for_file
+from app.integrity_client import (
+    register_baseline_for_file,
+    verify_file_against_baseline,
+)
 from app.metrics.prometheus import TENANT_QUOTA_REMAINING, TENANT_REQUESTS
 
 router = APIRouter(prefix="/api/v1/app", tags=["Documents & Transfers"])
@@ -32,6 +35,10 @@ FRONTEND_TRANSFER_URL = os.getenv("FRONTEND_TRANSFER_URL", "http://app.saas.loca
 
 class OTPVerifyRequest(BaseModel):
     otp_code: str
+
+
+class IntegrityVerifyRequest(BaseModel):
+    reason: str = "on_demand_check"
 
 
 @router.get("/doc")
@@ -51,7 +58,8 @@ def get_documents(
         cur.execute(
             """
             SELECT id::text, tenant_id, sender_email AS sender, recipient_email AS recipient,
-                   file_name AS title, file_size_bytes, otp_verified, expires_at, created_at
+                   file_name AS title, file_size_bytes, otp_verified,
+                   baseline_id, integrity_status, expires_at, created_at
             FROM transfers
             WHERE tenant_id = %s
             ORDER BY created_at DESC
@@ -164,6 +172,24 @@ async def upload_and_send_file(
         content=file_bytes,
         media_type=file.content_type or "application/octet-stream",
     )
+    baseline_id = integrity.get("baseline_id") if integrity else None
+    integrity_status = (
+        integrity.get("status")
+        if integrity and integrity.get("status")
+        else ("registered" if baseline_id else "degraded")
+    )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE transfers
+            SET baseline_id = %s, integrity_status = %s
+            WHERE id = %s::uuid
+            """,
+            (baseline_id, integrity_status, transfer_id),
+        )
+    conn.commit()
+
     if integrity:
         log_audit(
             conn,
@@ -172,7 +198,7 @@ async def upload_and_send_file(
             "INTEGRITY_BASELINE",
             safe_filename,
             client_ip,
-            f"baseline={integrity.get('baseline_id')} status={integrity.get('status')}",
+            f"baseline={baseline_id} status={integrity_status}",
         )
 
     download_url = f"{FRONTEND_TRANSFER_URL}/download/{transfer_id}"
@@ -210,8 +236,96 @@ async def upload_and_send_file(
     return {
         "status": "OK",
         "transfer_id": transfer_id,
+        "baseline_id": baseline_id,
+        "integrity_status": integrity_status,
         "download_url": download_url if recipient_val else None,
         "message": msg_out,
+    }
+
+
+@router.post("/doc/{transfer_id}/verify-integrity")
+def verify_document_integrity(
+    transfer_id: str,
+    body: Optional[IntegrityVerifyRequest] = None,
+    request: Request = None,
+    current_user: dict = Depends(get_current_tenant_user),
+    conn=Depends(get_db),
+):
+    """On-demand integrity verification of a tenant file against its IVS baseline."""
+    tenant_id = current_user.get("tenant_id")
+    user_email = current_user.get("sub")
+    client_ip = request.client.host if request and request.client else None
+    reason = body.reason if body else "on_demand_check"
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id::text, file_name, file_path, baseline_id, integrity_status
+            FROM transfers
+            WHERE id = %s::uuid AND tenant_id = %s
+            """,
+            (transfer_id, tenant_id),
+        )
+        transfer = cur.fetchone()
+
+    if not transfer:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found or does not belong to this tenant",
+        )
+
+    if not transfer["baseline_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No integrity baseline recorded for this transfer (registered in degraded mode).",
+        )
+
+    if not transfer["file_path"] or not os.path.exists(transfer["file_path"]):
+        raise HTTPException(
+            status_code=404,
+            detail="Physical file no longer exists on the VM.",
+        )
+
+    with open(transfer["file_path"], "rb") as f:
+        current_bytes = f.read()
+
+    result = verify_file_against_baseline(
+        tenant_id=tenant_id,
+        transfer_id=transfer_id,
+        baseline_id=transfer["baseline_id"],
+        content=current_bytes,
+        reason=reason,
+    )
+    verdict = result.get("verdict", "unknown")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE transfers
+            SET integrity_status = %s
+            WHERE id = %s::uuid AND tenant_id = %s
+            """,
+            (verdict, transfer_id, tenant_id),
+        )
+    conn.commit()
+
+    log_audit(
+        conn,
+        tenant_id,
+        user_email,
+        "INTEGRITY_VERIFY",
+        transfer["file_name"],
+        client_ip,
+        f"baseline={transfer['baseline_id']} verdict={verdict} reason={reason}",
+    )
+
+    return {
+        "status": "OK",
+        "transfer_id": transfer_id,
+        "baseline_id": transfer["baseline_id"],
+        "verdict": verdict,
+        "detail": result.get("detail"),
+        "checked_at": result.get("checked_at"),
     }
 
 

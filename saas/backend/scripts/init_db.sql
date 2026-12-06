@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     UNIQUE(tenant_id, email)
 );
 
--- 3. File transfers (on-disk object + optional download link + OTP)
+-- 3. File transfers (on-disk object + optional download link + OTP + IVS baseline)
 CREATE TABLE IF NOT EXISTS transfers (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id VARCHAR(50) REFERENCES tenants(tenant_id) ON DELETE CASCADE,
@@ -38,9 +38,14 @@ CREATE TABLE IF NOT EXISTS transfers (
     file_size_bytes BIGINT DEFAULT 0,
     otp_code VARCHAR(6),
     otp_verified BOOLEAN DEFAULT FALSE,
+    baseline_id VARCHAR(128),
+    integrity_status VARCHAR(32) DEFAULT 'pending',
     expires_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS baseline_id VARCHAR(128);
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS integrity_status VARCHAR(32) DEFAULT 'pending';
 
 -- 4. Audit trail (GDPR-oriented event log)
 CREATE TABLE IF NOT EXISTS audit_logs (

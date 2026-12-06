@@ -8,11 +8,11 @@ echo stub under services/integrity-stub/.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from typing import Any, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-import json
 
 CONTRACT_VERSION = "0.1.0"
 
@@ -55,7 +55,7 @@ def register_baseline_for_file(
 ) -> Optional[dict[str, Any]]:
     """Best-effort baseline registration after a successful upload."""
     if not _enabled():
-        return None
+        return {"status": "disabled", "baseline_id": None, "contract_version": CONTRACT_VERSION}
     payload = {
         "contract_version": CONTRACT_VERSION,
         "tenant_id": tenant_id,
@@ -73,16 +73,45 @@ def register_baseline_for_file(
         return _post("/v1/baselines", payload)
     except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         print(f"integrity baseline soft-fail: {exc}")
-        return {"status": "error", "error": str(exc), "contract_version": CONTRACT_VERSION}
+        return {
+            "status": "degraded",
+            "baseline_id": None,
+            "error": str(exc),
+            "contract_version": CONTRACT_VERSION,
+        }
 
 
 def verify_object(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Best-effort verification (drills / admin tools)."""
     if not _enabled():
-        return None
+        return {"verdict": "disabled", "contract_version": CONTRACT_VERSION}
     payload = {**payload, "contract_version": payload.get("contract_version", CONTRACT_VERSION)}
     try:
         return _post("/v1/verifications", payload)
     except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         print(f"integrity verify soft-fail: {exc}")
         return {"verdict": "unknown", "error": str(exc), "contract_version": CONTRACT_VERSION}
+
+
+def verify_file_against_baseline(
+    *,
+    tenant_id: str,
+    transfer_id: str,
+    baseline_id: Optional[str],
+    content: bytes,
+    reason: str = "on_demand_check",
+) -> dict[str, Any]:
+    """Verify current file bytes on disk against the stored IVS baseline."""
+    payload = {
+        "contract_version": CONTRACT_VERSION,
+        "tenant_id": tenant_id,
+        "baseline_id": baseline_id,
+        "object": {
+            "kind": "file",
+            "transfer_id": transfer_id,
+            "sha256": sha256_hex(content),
+        },
+        "context": {"reason": reason},
+    }
+    res = verify_object(payload)
+    return res or {"verdict": "unknown", "contract_version": CONTRACT_VERSION}
