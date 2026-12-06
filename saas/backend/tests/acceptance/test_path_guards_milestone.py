@@ -1,14 +1,4 @@
-"""Acceptance battery for the 2026-12-02 path-guards milestone.
-
-See ``docs/NEXT.md`` (path-guards milestone).
-
-Daniel: implement the guards, make every test in this file pass, then remove
-**all** ``TODO(path-guards)`` comments and ``@pytest.mark.xfail`` markers tied
-to this milestone (this file + ``test_storage_paths.py`` + the matching xfails
-in ``test_tenant_isolation.py`` / ``test_otp_download.py``).
-
-Out of scope here: OTP lockout, single-use links, Host binding, credits, Alessa IVS.
-"""
+"""Acceptance battery for the 2026-12-02 path-guards milestone."""
 
 import os
 from pathlib import Path
@@ -34,9 +24,7 @@ def _verify(api, transfer_id, otp):
 # --------------------------------------------------------------------------- #
 # Upload sanitisation
 # --------------------------------------------------------------------------- #
-@pytest.mark.xfail(reason="TODO(path-guards): upload title with ../ must not 500; prefer 400")
 def test_upload_rejects_traversal_title_with_client_error(api, storage_root):
-    # TODO(path-guards): remove xfail when upload returns 4xx and never writes outside tenant root
     headers = api.user_headers("tenant_a")
     resp = api.upload(headers, "x.txt", b"pwn", title="../../evil.txt")
     assert resp.status_code == 400
@@ -45,9 +33,7 @@ def test_upload_rejects_traversal_title_with_client_error(api, storage_root):
         assert os.path.abspath(str(stored)).startswith(str(storage_root / "tenant_a") + os.sep)
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): absolute-looking titles must be rejected")
 def test_upload_rejects_absolute_title(api, storage_root):
-    # TODO(path-guards)
     headers = api.user_headers("tenant_a")
     before = set(_files_under(storage_root / "tenant_a"))
     resp = api.upload(headers, "x.txt", b"pwn", title="/tmp/evil.txt")
@@ -58,9 +44,7 @@ def test_upload_rejects_absolute_title(api, storage_root):
         assert os.path.abspath(str(stored)).startswith(str(storage_root / "tenant_a") + os.sep)
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): vm_storage_path outside STORAGE_BASE_PATH must be refused")
 def test_upload_rejects_storage_path_outside_base(api, db_conn, storage_root):
-    # TODO(path-guards)
     with db_conn.cursor() as cur:
         cur.execute(
             "UPDATE tenants SET vm_storage_path = %s WHERE tenant_id = 'tenant_a'",
@@ -88,9 +72,7 @@ def sent(api, outbox):
     return resp.json()["transfer_id"], mail["otp_code"], content
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): OTP must not serve a path outside the tenant root")
 def test_otp_refuses_file_outside_tenant_root(api, sent, db_conn, tmp_path):
-    # TODO(path-guards)
     transfer_id, otp, _ = sent
     secret = tmp_path / "outside-secret.txt"
     secret.write_text("not a tenant file")
@@ -104,9 +86,7 @@ def test_otp_refuses_file_outside_tenant_root(api, sent, db_conn, tmp_path):
     assert b"not a tenant file" not in resp.content
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): OTP must not serve another tenant's file")
 def test_otp_refuses_file_in_other_tenant_root(api, sent, db_conn, storage_root):
-    # TODO(path-guards)
     transfer_id, otp, _ = sent
     foreign = storage_root / "tenant_b" / "other.txt"
     foreign.parent.mkdir(parents=True, exist_ok=True)
@@ -121,9 +101,7 @@ def test_otp_refuses_file_in_other_tenant_root(api, sent, db_conn, storage_root)
     assert b"tenant-b-private" not in resp.content
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): symlink escape should be rejected if present")
 def test_otp_refuses_symlink_escape(api, sent, db_conn, storage_root, tmp_path):
-    # TODO(path-guards): if the platform allows symlinks under the VM root
     transfer_id, otp, _ = sent
     outside = tmp_path / "linked-secret.txt"
     outside.write_text("via-symlink")

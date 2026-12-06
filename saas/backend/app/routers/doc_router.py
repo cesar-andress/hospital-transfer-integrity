@@ -19,11 +19,13 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from app import database
 from app.auth.middleware import get_current_tenant_user
-from app.database import STORAGE_BASE_PATH, get_db, log_audit
+from app.database import get_db, log_audit
 from app.email_utils import send_transfer_email
 from app.integrity_client import register_baseline_for_file
 from app.metrics.prometheus import TENANT_QUOTA_REMAINING, TENANT_REQUESTS
+from app.storage_paths import assert_under_root, safe_join
 
 router = APIRouter(prefix="/api/v1/app", tags=["Documents & Transfers"])
 
@@ -32,6 +34,24 @@ FRONTEND_TRANSFER_URL = os.getenv("FRONTEND_TRANSFER_URL", "http://app.saas.loca
 
 class OTPVerifyRequest(BaseModel):
     otp_code: str
+
+
+def _get_storage_base_path() -> str:
+    """Return active storage base path honoring runtime test environment overrides."""
+    return os.getenv("STORAGE_BASE_PATH") or database.STORAGE_BASE_PATH
+
+
+def _resolve_tenant_root(tenant_id: str, raw_vm_path: Optional[str]) -> str:
+    """Return validated tenant VM root strictly inside STORAGE_BASE_PATH."""
+    base_path = _get_storage_base_path()
+    candidate = raw_vm_path or os.path.join(base_path, tenant_id)
+    try:
+        return assert_under_root(base_path, candidate)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid tenant storage root configuration: {exc}",
+        ) from exc
 
 
 @router.get("/doc")
@@ -103,7 +123,7 @@ async def upload_and_send_file(
             raise HTTPException(status_code=404, detail="Tenant not found")
 
         quota_limit = tenant["quota_limit"]
-        vm_path = tenant["vm_storage_path"] or os.path.join(STORAGE_BASE_PATH, tenant_id)
+        vm_path = _resolve_tenant_root(tenant_id, tenant["vm_storage_path"])
 
         cur.execute(
             "SELECT COUNT(*)::int AS total FROM transfers WHERE tenant_id = %s",
@@ -119,12 +139,21 @@ async def upload_and_send_file(
             detail=f"Quota exceeded for tenant '{tenant_id}'. Max: {quota_limit}.",
         )
 
-    os.makedirs(vm_path, exist_ok=True)
+    raw_name = title.strip() if title and title.strip() else (file.filename or "")
     transfer_id = str(uuid.uuid4())
-    safe_filename = title.strip() if title and title.strip() else file.filename
-    stored_filename = f"{transfer_id}_{safe_filename}"
-    file_path = os.path.join(vm_path, stored_filename)
+    try:
+        # Validate both the logical filename and the final UUID-prefixed target path
+        safe_join(vm_path, raw_name)
+        safe_filename = raw_name
+        stored_filename = f"{transfer_id}_{safe_filename}"
+        file_path = safe_join(vm_path, stored_filename)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid filename or title: {exc}",
+        ) from exc
 
+    os.makedirs(vm_path, exist_ok=True)
     file_bytes = await file.read()
     with open(file_path, "wb") as out:
         out.write(file_bytes)
@@ -247,7 +276,29 @@ def verify_otp_and_download(
         )
         raise HTTPException(status_code=401, detail="Incorrect OTP code.")
 
-    if not os.path.exists(transfer["file_path"]):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT vm_storage_path FROM tenants WHERE tenant_id = %s",
+            (transfer["tenant_id"],),
+        )
+        tenant = cur.fetchone()
+
+    base_path = _get_storage_base_path()
+    raw_tenant_root = (
+        tenant["vm_storage_path"]
+        if tenant and tenant["vm_storage_path"]
+        else os.path.join(base_path, transfer["tenant_id"])
+    )
+    try:
+        tenant_root = assert_under_root(base_path, raw_tenant_root)
+        safe_file_path = assert_under_root(tenant_root, transfer["file_path"])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Stored file path escapes tenant storage root.",
+        ) from exc
+
+    if not os.path.exists(safe_file_path):
         raise HTTPException(status_code=404, detail="Physical file no longer exists on the VM.")
 
     with conn.cursor() as cur:
@@ -268,7 +319,7 @@ def verify_otp_and_download(
     )
 
     return FileResponse(
-        path=transfer["file_path"],
+        path=safe_file_path,
         filename=transfer["file_name"],
         media_type="application/octet-stream",
     )
@@ -287,6 +338,12 @@ def delete_document(
 
     with conn.cursor() as cur:
         cur.execute(
+            "SELECT vm_storage_path FROM tenants WHERE tenant_id = %s",
+            (tenant_id,),
+        )
+        tenant = cur.fetchone()
+
+        cur.execute(
             """
             DELETE FROM transfers
             WHERE id = %s::uuid AND tenant_id = %s
@@ -302,10 +359,24 @@ def delete_document(
             detail="Document not found or does not belong to this tenant",
         )
 
+    tenant_root = _resolve_tenant_root(
+        tenant_id, tenant["vm_storage_path"] if tenant else None
+    )
+    safe_file_path = None
+    if deleted["file_path"]:
+        try:
+            safe_file_path = assert_under_root(tenant_root, deleted["file_path"])
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Stored file path escapes tenant storage root.",
+            ) from exc
+
     conn.commit()
 
-    if deleted["file_path"] and os.path.exists(deleted["file_path"]):
-        os.remove(deleted["file_path"])
+    if safe_file_path and os.path.exists(safe_file_path):
+        os.remove(safe_file_path)
 
     log_audit(
         conn,

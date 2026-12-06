@@ -122,8 +122,6 @@ def test_credentials_of_one_tenant_do_not_work_in_another(api):
     assert api.login("tenant_b", "user1@alfa.com", "password123").status_code == 401
 
 
-# ---- Spec gaps (living spec: flip to passing, then remove the xfail) ------- #
-@pytest.mark.xfail(reason="TODO(path-guards): upload does not sanitize `title`; traversal names currently crash (500)")
 def test_upload_filename_traversal_is_neutralised(api, storage_root):
     headers = api.user_headers("tenant_a")
     resp = api.upload(headers, "x.txt", b"pwn", title="../../evil.txt")
@@ -133,7 +131,6 @@ def test_upload_filename_traversal_is_neutralised(api, storage_root):
         assert os.path.abspath(stored).startswith(str(storage_root / "tenant_a") + os.sep)
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): upload trusts tenants.vm_storage_path; never re-validated under STORAGE_BASE_PATH")
 def test_upload_rejects_tenant_whose_storage_path_escapes_base(api, db_conn, storage_root):
     with db_conn.cursor() as cur:
         cur.execute("UPDATE tenants SET vm_storage_path = %s WHERE tenant_id = 'tenant_a'",
