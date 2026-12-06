@@ -104,6 +104,22 @@ export async function uploadFile(token, file, title = '', recipient = null) {
   return await response.json();
 }
 
+/** Tenant workspace: request on-demand IVS integrity verification for a transfer. */
+export async function verifyDocumentIntegrity(token, transferId, reason = 'on_demand_check') {
+  const response = await fetch(`${API_BASE_URL}/app/doc/${transferId}/verify-integrity`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ reason }),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Failed to verify file integrity'));
+  }
+  return await response.json();
+}
+
 /** Tenant workspace: delete a transfer. */
 export async function deleteDocument(token, transferId) {
   const response = await fetch(`${API_BASE_URL}/app/doc/${transferId}`, {
