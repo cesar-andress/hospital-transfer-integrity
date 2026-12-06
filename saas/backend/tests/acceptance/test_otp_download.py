@@ -107,8 +107,6 @@ def test_deleted_transfer_link_stops_working(api, sent):
     assert _verify(api, transfer_id, otp).status_code == 404
 
 
-# ---- Spec gaps -------------------------------------------------------------- #
-@pytest.mark.xfail(reason="TODO(path-guards): verify-otp serves transfers.file_path as-is; no under-tenant-root check")
 def test_otp_download_refuses_file_outside_tenant_root(api, sent, db_conn, storage_root, tmp_path):
     transfer_id, otp, _ = sent
     secret = tmp_path / "outside-secret.txt"
@@ -120,7 +118,6 @@ def test_otp_download_refuses_file_outside_tenant_root(api, sent, db_conn, stora
     assert resp.content != b"not a tenant file"
 
 
-@pytest.mark.xfail(reason="TODO(path-guards): no check that tenant_a transfer stays inside tenant_a's root (not tenant_b)")
 def test_otp_download_refuses_file_in_another_tenants_root(api, sent, db_conn, storage_root):
     transfer_id, otp, _ = sent
     foreign = storage_root / "tenant_b" / "other.txt"
@@ -133,6 +130,7 @@ def test_otp_download_refuses_file_in_another_tenants_root(api, sent, db_conn, s
     assert resp.content != b"tenant-b-private"
 
 
+# ---- Spec gaps -------------------------------------------------------------- #
 @pytest.mark.xfail(reason="OTP brute force is unbounded (6 digits, no lockout / rate limit)")
 def test_otp_is_locked_after_five_failed_attempts(api, sent):
     transfer_id, otp, _ = sent
