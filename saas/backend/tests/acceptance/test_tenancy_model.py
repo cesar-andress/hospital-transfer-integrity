@@ -1,7 +1,12 @@
 """Spec: one VM filesystem per tenant, N users per tenant, shared front end.
 
-Also covers provisioning via the WooCommerce webhook (shop purchase -> tenant).
+Also covers provisioning via the WooCommerce webhook (shop purchase -> tenant),
+the authoritative ``vms`` table, ``owner``-only invitations, and transactional
+``max_accounts`` enforcement under concurrency.
 """
+
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +17,7 @@ def _order(email="boss@newco.test", company="NewCo SL", cif="B12345678", **extra
     return payload
 
 
-# ---- Many users, one filesystem ------------------------------------------- #
+# ---- Many users, one filesystem & authoritative vms table ------------------ #
 def test_users_of_a_tenant_share_the_same_filesystem(api):
     u1 = api.user_headers("tenant_a", "user1@alfa.com")
     u2 = api.user_headers("tenant_a", "user2@alfa.com")
@@ -32,9 +37,27 @@ def test_users_table_has_no_private_storage_path(db_conn):
 
 def test_each_tenant_has_exactly_one_storage_root(db_conn):
     with db_conn.cursor() as cur:
-        cur.execute("SELECT count(*) AS total, count(DISTINCT vm_storage_path) AS d FROM tenants")
-        row = cur.fetchone()
-    assert row["total"] == row["d"]
+        cur.execute("SELECT count(*) AS total, count(DISTINCT tenant_id) AS d_tenants, count(DISTINCT storage_root) AS d_roots FROM vms")
+        vm_row = cur.fetchone()
+        cur.execute("SELECT count(*) AS t_total FROM tenants")
+        t_row = cur.fetchone()
+    assert vm_row["total"] == t_row["t_total"]
+    assert vm_row["total"] == vm_row["d_tenants"] == vm_row["d_roots"]
+
+
+def test_vms_migration_is_idempotent(db_conn):
+    init_sql_path = Path(__file__).resolve().parents[2] / "scripts" / "init_db.sql"
+    sql_text = init_sql_path.read_text(encoding="utf-8")
+
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS before_count FROM vms")
+        before = cur.fetchone()["before_count"]
+        cur.execute(sql_text)
+        cur.execute("SELECT count(*) AS after_count FROM vms")
+        after = cur.fetchone()["after_count"]
+    db_conn.commit()
+
+    assert before == after
 
 
 # ---- Provisioning via WooCommerce webhook --------------------------------- #
@@ -48,11 +71,14 @@ def test_webhook_provision_creates_tenant_user_and_storage_root(api, db_conn, st
     with db_conn.cursor() as cur:
         cur.execute("SELECT * FROM tenants WHERE tenant_id = %s", (tenant_id,))
         tenant = cur.fetchone()
-        cur.execute("SELECT email FROM users WHERE tenant_id = %s", (tenant_id,))
-        users = [r["email"] for r in cur.fetchall()]
+        cur.execute("SELECT * FROM vms WHERE tenant_id = %s", (tenant_id,))
+        vm = cur.fetchone()
+        cur.execute("SELECT email, role FROM users WHERE tenant_id = %s", (tenant_id,))
+        users = cur.fetchall()
     assert tenant["quota_limit"] == 100 and tenant["max_accounts"] == 10
-    assert tenant["vm_storage_path"] == str(storage_root / tenant_id)
-    assert users == ["boss@newco.test"]
+    assert vm is not None and vm["kind"] == "fs" and vm["status"] == "active"
+    assert vm["storage_root"] == str(storage_root / tenant_id)
+    assert [(u["email"], u["role"]) for u in users] == [("boss@newco.test", "owner")]
     assert outbox["activation"][0]["tenant_id"] == tenant_id
 
 
@@ -101,8 +127,7 @@ def test_check_company_reports_existing_and_unknown_companies(api):
     assert unknown == {"exists": False}
 
 
-# ---- Spec gaps -------------------------------------------------------------- #
-@pytest.mark.xfail(reason="no endpoint to add users to a tenant yet; max_accounts is never enforced")
+# ---- Multi-user account limits & colleague invitations (D3) ----------------- #
 def test_tenant_cannot_exceed_max_accounts(api):
     api.create_tenant("tiny", max_accounts=2)
     admin = api.admin_headers()
@@ -118,11 +143,79 @@ def test_tenant_cannot_exceed_max_accounts(api):
     assert statuses[1] in (403, 409, 422), "third account exceeds max_accounts=2"
 
 
-@pytest.mark.xfail(reason="tenant owner cannot invite colleagues yet (no /app/users endpoint)")
-def test_tenant_owner_can_invite_a_colleague_into_the_same_vm(api):
-    owner = api.user_headers("tenant_a")
+def test_tenant_owner_can_invite_a_colleague_into_the_same_vm(api, db_conn):
+    owner = api.user_headers("tenant_a", "user1@alfa.com")
     resp = api.client.post("/api/v1/app/users", json={"email": "new@alfa.com", "name": "New"}, headers=owner)
     assert resp.status_code == 201
+    created = resp.json()["user"]
+    assert created["email"] == "new@alfa.com"
+    assert created["role"] == "user"
+    assert created["generated_password"]
+
+    # Invited colleague can log in, sees owner's files, and sees nothing from tenant_b
+    api.upload(api.user_headers("tenant_b", "user1@beta.com"), "beta-secret.pdf", b"beta-only")
+    colleague = api.user_headers("tenant_a", "new@alfa.com", created["generated_password"])
+    api.upload(owner, "team-plan.pdf", b"shared-content")
+    docs = api.documents(colleague)["documents"]
+    assert [d["title"] for d in docs] == ["team-plan.pdf"]
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT action, target_resource FROM audit_logs WHERE tenant_id = 'tenant_a' AND action = 'USER_INVITED'"
+        )
+        audit = cur.fetchone()
+    assert audit is not None and audit["target_resource"] == "new@alfa.com"
+
+
+def test_non_owner_user_cannot_invite_colleagues_returns_403(api):
+    regular_user = api.user_headers("tenant_a", "user2@alfa.com")
+    resp = api.client.post(
+        "/api/v1/app/users",
+        json={"email": "blocked@alfa.com", "name": "Blocked"},
+        headers=regular_user,
+    )
+    assert resp.status_code == 403
+
+
+def test_inviting_duplicate_email_in_same_tenant_returns_409(api):
+    owner = api.user_headers("tenant_a", "user1@alfa.com")
+    resp = api.client.post(
+        "/api/v1/app/users",
+        json={"email": "user2@alfa.com", "name": "Duplicate"},
+        headers=owner,
+    )
+    assert resp.status_code == 409
+
+
+def test_concurrent_invites_with_max_accounts_2_create_exactly_one_account(api, db_conn):
+    api.create_tenant("raceorg", max_accounts=2)
+    owner = api.user_headers("raceorg", "owner@raceorg.test", "pw-12345")
+
+    barrier = threading.Barrier(2)
+    results = []
+    lock = threading.Lock()
+
+    def _invite(idx: int):
+        barrier.wait()
+        r = api.client.post(
+            "/api/v1/app/users",
+            json={"email": f"racer{idx}@raceorg.test", "name": f"Racer {idx}"},
+            headers=owner,
+        )
+        with lock:
+            results.append(r.status_code)
+
+    t1 = threading.Thread(target=_invite, args=(1,))
+    t2 = threading.Thread(target=_invite, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert sorted(results) == [201, 409]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS total FROM users WHERE tenant_id = 'raceorg'")
+        assert cur.fetchone()["total"] == 2
 
 
 @pytest.mark.xfail(reason="WooCommerce webhook is unauthenticated (demo); needs HMAC X-WC-Webhook-Signature")
