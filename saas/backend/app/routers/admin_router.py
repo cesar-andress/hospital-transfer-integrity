@@ -6,8 +6,9 @@ import shutil
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from app import database
 from app.auth.middleware import get_current_tenant_user
-from app.database import STORAGE_BASE_PATH, get_db, log_audit
+from app.database import get_db, log_audit
 from app.models.tenants import TenantCreate
 from app.routers.users_router import TenantUserCreateRequest, create_user_for_tenant
 
@@ -26,7 +27,7 @@ def verify_superadmin(current_user: dict = Depends(get_current_tenant_user)):
 
 @router.get("/tenants")
 def list_tenants(admin: dict = Depends(verify_superadmin), conn=Depends(get_db)):
-    """Return all tenants with used / remaining transfer quota."""
+    """Return all tenants with used / remaining transfer quota and authoritative VM storage_root."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -36,14 +37,17 @@ def list_tenants(admin: dict = Depends(verify_superadmin), conn=Depends(get_db))
                 t.email,
                 t.max_accounts,
                 t.quota_limit,
-                t.vm_storage_path,
+                COALESCE(v.storage_root, t.vm_storage_path) AS vm_storage_path,
+                v.kind AS vm_kind,
+                v.status AS vm_status,
                 t.is_active,
                 t.created_at,
                 COUNT(tr.id)::int AS used_quota,
                 GREATEST(0, t.quota_limit - COUNT(tr.id))::int AS quota_remaining
             FROM tenants t
+            LEFT JOIN vms v ON t.tenant_id = v.tenant_id
             LEFT JOIN transfers tr ON t.tenant_id = tr.tenant_id
-            GROUP BY t.tenant_id
+            GROUP BY t.tenant_id, v.storage_root, v.kind, v.status
             ORDER BY t.created_at ASC
             """
         )
@@ -57,14 +61,15 @@ def create_tenant(
     admin: dict = Depends(verify_superadmin),
     conn=Depends(get_db),
 ):
-    """Create a tenant row, first user, and empty on-disk storage folder."""
+    """Create a tenant row, authoritative VM record, owner user, and storage folder."""
     if not re.match(r"^[a-zA-Z0-9_-]+$", tenant_in.tenant_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="tenant_id may only contain letters, numbers, hyphens and underscores.",
         )
 
-    vm_path = os.path.join(STORAGE_BASE_PATH, tenant_in.tenant_id)
+    base_storage = os.getenv("STORAGE_BASE_PATH") or database.STORAGE_BASE_PATH
+    vm_path = os.path.join(base_storage, tenant_in.tenant_id)
 
     try:
         with conn.cursor() as cur:
@@ -99,8 +104,17 @@ def create_tenant(
 
             cur.execute(
                 """
+                INSERT INTO vms (tenant_id, kind, storage_root, status)
+                VALUES (%s, 'fs', %s, 'active')
+                ON CONFLICT (tenant_id) DO UPDATE SET storage_root = EXCLUDED.storage_root
+                """,
+                (tenant_in.tenant_id, vm_path),
+            )
+
+            cur.execute(
+                """
                 INSERT INTO users (tenant_id, email, password, name, role)
-                VALUES (%s, %s, %s, %s, 'user')
+                VALUES (%s, %s, %s, %s, 'owner')
                 """,
                 (
                     tenant_in.tenant_id,
@@ -219,9 +233,15 @@ def delete_tenant(
     admin: dict = Depends(verify_superadmin),
     conn=Depends(get_db),
 ):
-    """Cascade-delete the tenant in Postgres and purge its storage directory."""
+    """Cascade-delete the tenant (and its vms row) in Postgres and purge its storage directory."""
     try:
         with conn.cursor() as cur:
+            cur.execute(
+                "SELECT storage_root FROM vms WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            vm_row = cur.fetchone()
+
             cur.execute(
                 "DELETE FROM tenants WHERE tenant_id = %s RETURNING tenant_id, vm_storage_path",
                 (tenant_id,),
@@ -245,10 +265,10 @@ def delete_tenant(
             detail=f"Error deleting tenant: {exc}",
         )
 
-    # Only delete paths that stay under STORAGE_BASE_PATH (path-traversal guard).
-    vm_path = deleted.get("vm_storage_path")
+    base_storage = os.getenv("STORAGE_BASE_PATH") or database.STORAGE_BASE_PATH
+    vm_path = (vm_row["storage_root"] if vm_row else None) or deleted.get("vm_storage_path")
     if vm_path:
-        abs_base = os.path.abspath(STORAGE_BASE_PATH)
+        abs_base = os.path.abspath(base_storage)
         abs_vm = os.path.abspath(vm_path)
         if abs_vm.startswith(abs_base + os.sep) and os.path.exists(abs_vm):
             shutil.rmtree(abs_vm, ignore_errors=True)

@@ -15,7 +15,8 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
-from app.database import STORAGE_BASE_PATH, get_db, log_audit
+from app import database
+from app.database import get_db, log_audit
 
 router = APIRouter(prefix="/api/v1/webhooks", tags=["Webhooks & Activation"])
 
@@ -134,7 +135,7 @@ def _extract_cif_from_payload(payload: dict, billing: dict) -> str:
 async def woocommerce_order_webhook(request: Request, conn=Depends(get_db)):
     """
     Recibe el webhook 'Pedido completado' de WooCommerce.
-    Si el CIF/NIF o email ya existen, amplía su cuota (+100); si es nuevo, crea Tenant con CIF.
+    Si el CIF/NIF o email ya existen, amplía su cuota (+100); si es nuevo, crea Tenant, VM y owner.
     """
     try:
         payload = await request.json()
@@ -153,7 +154,6 @@ async def woocommerce_order_webhook(request: Request, conn=Depends(get_db)):
 
     try:
         with conn.cursor() as cur:
-            # 1. Buscar empresa existente por CIF/NIF oficial o por email
             cur.execute(
                 """
                 SELECT t.tenant_id, t.name, t.quota_limit, u.email AS user_email, u.password
@@ -194,11 +194,12 @@ async def woocommerce_order_webhook(request: Request, conn=Depends(get_db)):
                 )
                 return {"status": "OK", "tenant_id": existing["tenant_id"], "message": "Cuota ampliada correctamente."}
 
-            # 2. Alta nueva de organización con CIF/NIF oficial
+            # 2. Alta nueva de organización, su fila autoritativa en vms y su primer usuario owner
             raw_slug = re.sub(r"[^a-zA-Z0-9]", "_", company_name.lower()).strip("_")
             tenant_id = f"tenant_{raw_slug[:20]}_{secrets.token_hex(2)}"
             temp_password = secrets.token_urlsafe(8)
-            vm_path = os.path.join(STORAGE_BASE_PATH, tenant_id)
+            base_storage = os.getenv("STORAGE_BASE_PATH") or database.STORAGE_BASE_PATH
+            vm_path = os.path.join(base_storage, tenant_id)
 
             cur.execute(
                 """
@@ -209,8 +210,16 @@ async def woocommerce_order_webhook(request: Request, conn=Depends(get_db)):
             )
             cur.execute(
                 """
+                INSERT INTO vms (tenant_id, kind, storage_root, status)
+                VALUES (%s, 'fs', %s, 'active')
+                ON CONFLICT (tenant_id) DO UPDATE SET storage_root = EXCLUDED.storage_root
+                """,
+                (tenant_id, vm_path)
+            )
+            cur.execute(
+                """
                 INSERT INTO users (tenant_id, email, password, name, role)
-                VALUES (%s, %s, %s, %s, 'user')
+                VALUES (%s, %s, %s, %s, 'owner')
                 """,
                 (tenant_id, email_clean, temp_password, company_name)
             )

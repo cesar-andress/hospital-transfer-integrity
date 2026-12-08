@@ -19,8 +19,9 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from app import database
 from app.auth.middleware import get_current_tenant_user
-from app.database import STORAGE_BASE_PATH, get_db, log_audit
+from app.database import get_db, log_audit
 from app.email_utils import send_transfer_email
 from app.integrity_client import register_baseline_for_file
 from app.metrics.prometheus import TENANT_QUOTA_REMAINING, TENANT_REQUESTS
@@ -84,7 +85,7 @@ async def upload_and_send_file(
     conn=Depends(get_db),
 ):
     """
-    Store a file under the tenant VM path.
+    Store a file under the authoritative tenant VM storage_root (from ``vms``).
 
     If ``recipient`` is set, generate an OTP, email the download link, and
     count the transfer against the tenant quota (quota = number of files).
@@ -95,7 +96,12 @@ async def upload_and_send_file(
 
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT quota_limit, vm_storage_path FROM tenants WHERE tenant_id = %s",
+            """
+            SELECT t.quota_limit, COALESCE(v.storage_root, t.vm_storage_path) AS storage_root
+            FROM tenants t
+            LEFT JOIN vms v ON t.tenant_id = v.tenant_id
+            WHERE t.tenant_id = %s
+            """,
             (tenant_id,),
         )
         tenant = cur.fetchone()
@@ -103,7 +109,8 @@ async def upload_and_send_file(
             raise HTTPException(status_code=404, detail="Tenant not found")
 
         quota_limit = tenant["quota_limit"]
-        vm_path = tenant["vm_storage_path"] or os.path.join(STORAGE_BASE_PATH, tenant_id)
+        base_storage = os.getenv("STORAGE_BASE_PATH") or database.STORAGE_BASE_PATH
+        vm_path = tenant["storage_root"] or os.path.join(base_storage, tenant_id)
 
         cur.execute(
             "SELECT COUNT(*)::int AS total FROM transfers WHERE tenant_id = %s",

@@ -4,6 +4,8 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 1. Tenants (organizations / isolated storage + quota)
+-- Note: tenants.vm_storage_path is retained for backwards compatibility with legacy
+-- fixtures/queries, while vms.storage_root is the single source of truth for storage roots.
 CREATE TABLE IF NOT EXISTS tenants (
     tenant_id VARCHAR(50) PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
@@ -15,6 +17,34 @@ CREATE TABLE IF NOT EXISTS tenants (
     is_active BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 1b. Tenant VMs (authoritative storage root & provisioning kind per tenant)
+CREATE TABLE IF NOT EXISTS vms (
+    id SERIAL PRIMARY KEY,
+    tenant_id VARCHAR(50) UNIQUE NOT NULL REFERENCES tenants(tenant_id) ON DELETE CASCADE,
+    kind VARCHAR(16) NOT NULL DEFAULT 'fs' CHECK (kind IN ('fs', 'linux')),
+    storage_root VARCHAR(255) NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'active',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Keep vms.storage_root synchronized if legacy code updates tenants.vm_storage_path
+CREATE OR REPLACE FUNCTION sync_tenant_vm_row() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.vm_storage_path IS NOT NULL THEN
+        INSERT INTO vms (tenant_id, kind, storage_root, status)
+        VALUES (NEW.tenant_id, 'fs', NEW.vm_storage_path, 'active')
+        ON CONFLICT (tenant_id) DO UPDATE
+            SET storage_root = EXCLUDED.storage_root;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sync_tenant_vm_row ON tenants;
+CREATE TRIGGER trg_sync_tenant_vm_row
+AFTER INSERT OR UPDATE OF vm_storage_path ON tenants
+FOR EACH ROW EXECUTE FUNCTION sync_tenant_vm_row();
 
 -- 2. Users belonging to each tenant
 CREATE TABLE IF NOT EXISTS users (
@@ -63,10 +93,17 @@ VALUES
     ('tenant_b', 'Organización Beta', 'user1@beta.com', 5, 5, '/app/vm_storage/tenant_b')
 ON CONFLICT (tenant_id) DO NOTHING;
 
+-- Idempotent backfill into vms for any pre-existing tenants
+INSERT INTO vms (tenant_id, kind, storage_root, status)
+SELECT tenant_id, 'fs', vm_storage_path, 'active'
+FROM tenants
+WHERE vm_storage_path IS NOT NULL
+ON CONFLICT (tenant_id) DO NOTHING;
+
 INSERT INTO users (tenant_id, email, password, name, role)
 VALUES
-    ('tenant_a', 'user1@alfa.com', 'password123', 'Usuario 1 (Alfa)', 'user'),
+    ('tenant_a', 'user1@alfa.com', 'password123', 'Usuario 1 (Alfa)', 'owner'),
     ('tenant_a', 'user2@alfa.com', 'password123', 'Usuario 2 (Alfa)', 'user'),
-    ('tenant_b', 'user1@beta.com', 'password123', 'Usuario 1 (Beta)', 'user'),
+    ('tenant_b', 'user1@beta.com', 'password123', 'Usuario 1 (Beta)', 'owner'),
     ('tenant_b', 'user2@beta.com', 'password123', 'Usuario 2 (Beta)', 'user')
 ON CONFLICT (tenant_id, email) DO NOTHING;

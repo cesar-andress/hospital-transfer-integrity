@@ -44,7 +44,9 @@ def create_user_for_tenant(
         )
 
     clean_name = (name or clean_email.split("@")[0]).strip()
-    effective_password = password if password and password.strip() else secrets.token_urlsafe(10)
+    effective_password = (
+        password if password and password.strip() else secrets.token_urlsafe(10)
+    )
 
     with conn.cursor() as cur:
         cur.execute(
@@ -103,7 +105,9 @@ def create_user_for_tenant(
         )
         created = dict(cur.fetchone())
 
-    created["generated_password"] = None if (password and password.strip()) else effective_password
+    created["generated_password"] = (
+        None if (password and password.strip()) else effective_password
+    )
     return created
 
 
@@ -155,12 +159,26 @@ def invite_tenant_user(
     current_user: dict = Depends(get_current_tenant_user),
     conn=Depends(get_db),
 ):
-    """Invite a colleague into the caller's tenant VM within max_accounts."""
+    """Invite a colleague into the caller's tenant VM (owner role required, within max_accounts)."""
     tenant_id = current_user.get("tenant_id")
+    caller_email = current_user.get("sub")
     if current_user.get("role") == "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Use /api/v1/admin/tenants/{tenant_id}/users for admin user creation",
+        )
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT role FROM users WHERE tenant_id = %s AND LOWER(email) = LOWER(%s)",
+            (tenant_id, caller_email),
+        )
+        caller_row = cur.fetchone()
+
+    if not caller_row or caller_row["role"] != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the tenant owner can invite new users.",
         )
 
     try:
@@ -170,6 +188,7 @@ def invite_tenant_user(
             email=payload.email,
             name=payload.name,
             password=payload.password,
+            role="user",
         )
         conn.commit()
     except HTTPException:
@@ -186,7 +205,7 @@ def invite_tenant_user(
     log_audit(
         conn,
         tenant_id,
-        current_user.get("sub"),
+        caller_email,
         "USER_INVITED",
         created["email"],
         client_ip,
