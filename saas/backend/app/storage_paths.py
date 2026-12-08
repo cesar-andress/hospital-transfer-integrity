@@ -2,10 +2,10 @@
 
 import ntpath
 import os
-from pathlib import Path
 from typing import Union
 
 PathLike = Union[str, os.PathLike]
+MAX_FILENAME_BYTES = 255
 
 
 def assert_under_root(root: PathLike, path: PathLike) -> str:
@@ -13,7 +13,12 @@ def assert_under_root(root: PathLike, path: PathLike) -> str:
     real_root = os.path.realpath(os.fspath(root))
     real_target = os.path.realpath(os.fspath(path))
 
-    if real_target == real_root or not real_target.startswith(real_root + os.sep):
+    try:
+        common = os.path.commonpath([real_root, real_target])
+    except ValueError as exc:
+        raise ValueError(f"Path '{path}' is on a different drive than '{root}'") from exc
+
+    if common != real_root or real_target == real_root:
         raise ValueError(f"Path '{path}' escapes storage root '{root}'")
 
     return real_target
@@ -26,6 +31,9 @@ def safe_join(root: PathLike, name: str) -> str:
 
     if "\x00" in name:
         raise ValueError("Filename contains null byte")
+
+    if len(name.encode("utf-8")) > MAX_FILENAME_BYTES:
+        raise ValueError(f"Filename exceeds {MAX_FILENAME_BYTES} bytes")
 
     # Reject absolute paths, Windows drive prefixes, and any directory separators
     if (
