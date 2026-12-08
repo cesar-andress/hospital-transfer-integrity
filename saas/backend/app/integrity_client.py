@@ -1,8 +1,8 @@
 """HTTP client for Alessa's Integrity Verification Service (IVS).
 
 When INTEGRITY_ENABLED is false or the remote call fails, callers soft-fail:
-the transfer SaaS must keep working. The default compose target is the local
-echo stub under services/integrity-stub/.
+the transfer SaaS must keep working. Standalone compose defaults to the local
+echo stub (http://integrity-stub:8090); joint compose points to http://api:8090.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 CONTRACT_VERSION = "0.1.0"
+REQUEST_TIMEOUT_SECONDS = 3.0
 
 
 def _enabled() -> bool:
@@ -41,7 +42,7 @@ def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers["X-Integrity-Token"] = token
     body = json.dumps(payload).encode("utf-8")
     req = Request(url, data=body, headers=headers, method="POST")
-    with urlopen(req, timeout=5) as resp:
+    with urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -52,10 +53,14 @@ def register_baseline_for_file(
     filename: str,
     content: bytes,
     media_type: str = "application/octet-stream",
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any]:
     """Best-effort baseline registration after a successful upload."""
     if not _enabled():
-        return {"status": "disabled", "baseline_id": None, "contract_version": CONTRACT_VERSION}
+        return {
+            "status": "disabled",
+            "baseline_id": None,
+            "contract_version": CONTRACT_VERSION,
+        }
     payload = {
         "contract_version": CONTRACT_VERSION,
         "tenant_id": tenant_id,
@@ -70,27 +75,27 @@ def register_baseline_for_file(
         "context": {"source": "mvp-saas-upload", "case": "file"},
     }
     try:
-        return _post("/v1/baselines", payload)
+        res = _post("/v1/baselines", payload)
+        baseline_id = res.get("baseline_id")
+        if not baseline_id:
+            return {
+                "status": "degraded",
+                "baseline_id": None,
+                "reason": "IVS response missing baseline_id",
+                "contract_version": CONTRACT_VERSION,
+            }
+        return {
+            "status": "registered",
+            "baseline_id": baseline_id,
+            "contract_version": res.get("contract_version", CONTRACT_VERSION),
+        }
     except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        print(f"integrity baseline soft-fail: {exc}")
         return {
             "status": "degraded",
             "baseline_id": None,
-            "error": str(exc),
+            "reason": str(exc),
             "contract_version": CONTRACT_VERSION,
         }
-
-
-def verify_object(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Best-effort verification (drills / admin tools)."""
-    if not _enabled():
-        return {"verdict": "disabled", "contract_version": CONTRACT_VERSION}
-    payload = {**payload, "contract_version": payload.get("contract_version", CONTRACT_VERSION)}
-    try:
-        return _post("/v1/verifications", payload)
-    except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        print(f"integrity verify soft-fail: {exc}")
-        return {"verdict": "unknown", "error": str(exc), "contract_version": CONTRACT_VERSION}
 
 
 def verify_file_against_baseline(
@@ -102,6 +107,8 @@ def verify_file_against_baseline(
     reason: str = "on_demand_check",
 ) -> dict[str, Any]:
     """Verify current file bytes on disk against the stored IVS baseline."""
+    if not _enabled():
+        return {"verdict": "disabled", "contract_version": CONTRACT_VERSION}
     payload = {
         "contract_version": CONTRACT_VERSION,
         "tenant_id": tenant_id,
@@ -113,5 +120,11 @@ def verify_file_against_baseline(
         },
         "context": {"reason": reason},
     }
-    res = verify_object(payload)
-    return res or {"verdict": "unknown", "contract_version": CONTRACT_VERSION}
+    try:
+        return _post("/v1/verifications", payload)
+    except (URLError, HTTPError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        return {
+            "verdict": "degraded",
+            "reason": str(exc),
+            "contract_version": CONTRACT_VERSION,
+        }

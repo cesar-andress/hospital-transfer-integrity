@@ -2,7 +2,7 @@
 # Usage (from repo root), after adapting saas/.env:
 #   docker compose -f saas/docker-compose.yml -f docker-compose.joint.yml up --build
 #
-# This file only adds/overrides the integrity service. Keep SaaS own compose as base.
+# This file wires the SaaS backend to the real IVS container on the joint network.
 
 services:
   api:
@@ -14,3 +14,11 @@ services:
       IVS_REQUIRE_TOKEN: ${IVS_REQUIRE_TOKEN:-false}
       IVS_CONTRACT_VERSION: "0.1.0"
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8090"]
+
+  backend:
+    environment:
+      INTEGRITY_ENABLED: ${INTEGRITY_ENABLED:-true}
+      INTEGRITY_API_BASE_URL: http://api:8090
+      INTEGRITY_SHARED_TOKEN: ${INTEGRITY_SHARED_TOKEN:-demo-integrity-token}
+    depends_on:
+      - api

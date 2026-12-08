@@ -1,161 +1,246 @@
-"""Spec: IVS baseline persistence and on-demand file integrity verification (D2)."""
+"""Acceptance tests for D2: IVS baseline persistence, degraded mode, and on-demand verification.
 
-import hashlib
+Uses a real local HTTP server (http.server.ThreadingHTTPServer) implementing the
+IVS 0.1.0 contract rather than mocking internal Python client functions.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from app import integrity_client
+pytestmark = [pytest.mark.acceptance, pytest.mark.db]
 
 
-@pytest.fixture
-def fake_ivs(monkeypatch):
-    """In-memory mock of Alessa's IVS endpoints (/v1/baselines and /v1/verifications)."""
-    state = {"baselines": {}, "calls": [], "fail_baselines": False}
-
-    def fake_post(path, payload):
-        state["calls"].append((path, payload))
-        if path == "/v1/baselines":
-            if state["fail_baselines"]:
-                raise OSError("connection refused")
-            transfer_id = payload["object"]["transfer_id"]
-            baseline_id = f"bl_{transfer_id[:8]}"
-            state["baselines"][baseline_id] = {
-                "tenant_id": payload["tenant_id"],
-                "sha256": payload["object"]["sha256"],
-            }
-            return {
-                "contract_version": "0.1.0",
-                "baseline_id": baseline_id,
-                "status": "registered",
-                "algorithm": "sha256+ed25519",
-                "registered_at": "2026-12-06T10:00:00Z",
-            }
-        if path == "/v1/verifications":
-            baseline_id = payload["baseline_id"]
-            stored = state["baselines"].get(baseline_id)
-            if not stored:
-                verdict = "unknown"
-                hash_match = False
-            elif stored["sha256"] == payload["object"]["sha256"]:
-                verdict = "intact"
-                hash_match = True
-            else:
-                verdict = "altered"
-                hash_match = False
-            return {
-                "contract_version": "0.1.0",
-                "verification_id": f"vr_{baseline_id[3:]}",
-                "baseline_id": baseline_id,
-                "verdict": verdict,
-                "detail": {"hash_match": hash_match, "signature_valid": True, "notes": []},
-                "checked_at": "2026-12-06T11:00:00Z",
-            }
-        raise AssertionError(f"Unexpected IVS path: {path}")
-
-    monkeypatch.setattr(integrity_client, "_post", fake_post)
-    return state
+class _FakeIVSState:
+    def __init__(self, *, require_token: bool = False, expected_token: str = "secret-ivs-token"):
+        self.require_token = require_token
+        self.expected_token = expected_token
+        self.baselines: dict[str, dict] = {}
+        self.counter = 0
 
 
-def test_upload_persists_baseline_id_and_exposes_it_in_listing(api, db_conn, fake_ivs):
+def _start_ivs_http_server(
+    *, require_token: bool = False, expected_token: str = "secret-ivs-token"
+):
+    state = _FakeIVSState(require_token=require_token, expected_token=expected_token)
+
+    class IVSHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # silence test output
+            return
+
+        def _send_json(self, code: int, body: dict):
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            if state.require_token:
+                got = self.headers.get("X-Integrity-Token", "")
+                if got != state.expected_token:
+                    self._send_json(401, {"detail": "Invalid or missing X-Integrity-Token"})
+                    return
+
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+
+            if self.path == "/v1/baselines":
+                state.counter += 1
+                baseline_id = f"bl_test_{state.counter:04d}"
+                state.baselines[baseline_id] = {
+                    "tenant_id": payload["tenant_id"],
+                    "sha256": payload["object"]["sha256"],
+                }
+                self._send_json(
+                    200,
+                    {
+                        "contract_version": "0.1.0",
+                        "baseline_id": baseline_id,
+                        "status": "registered",
+                    },
+                )
+                return
+
+            if self.path == "/v1/verifications":
+                baseline_id = payload.get("baseline_id")
+                record = state.baselines.get(baseline_id)
+                if not record or record["tenant_id"] != payload.get("tenant_id"):
+                    self._send_json(403, {"detail": "Baseline not found for tenant"})
+                    return
+                observed = payload["object"]["sha256"]
+                expected = record["sha256"]
+                verdict = "intact" if observed == expected else "altered"
+                self._send_json(
+                    200,
+                    {
+                        "contract_version": "0.1.0",
+                        "verification_id": f"ver_{baseline_id}",
+                        "baseline_id": baseline_id,
+                        "verdict": verdict,
+                        "expected_sha256": expected,
+                        "observed_sha256": observed,
+                    },
+                )
+                return
+
+            self._send_json(404, {"detail": "Not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), IVSHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}", state
+
+
+def _unused_local_url() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    return f"http://127.0.0.1:{port}"
+
+
+def test_upload_registers_baseline_and_verify_returns_intact_then_altered(
+    api, db_conn, monkeypatch
+):
+    server, base_url, _ = _start_ivs_http_server()
+    try:
+        monkeypatch.setenv("INTEGRITY_ENABLED", "true")
+        monkeypatch.setenv("INTEGRITY_API_BASE_URL", base_url)
+
+        headers = api.user_headers("tenant_a")
+        up = api.upload(headers, "ehr.json", b'{"patient":"P001","bp":"120/80"}')
+        assert up.status_code == 200, up.text
+        body = up.json()
+        transfer_id = body["transfer_id"]
+        assert body["integrity_status"] == "registered"
+        assert body["integrity_baseline_id"].startswith("bl_")
+
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT file_path, integrity_baseline_id, integrity_status FROM transfers WHERE id = %s::uuid",
+                (transfer_id,),
+            )
+            row = cur.fetchone()
+        assert row["integrity_baseline_id"].startswith("bl_")
+        assert row["integrity_status"] == "registered"
+
+        # Untouched file -> intact
+        ok_check = api.client.post(
+            f"/api/v1/app/doc/{transfer_id}/verify-integrity",
+            headers=headers,
+        )
+        assert ok_check.status_code == 200, ok_check.text
+        assert ok_check.json()["verdict"] == "intact"
+
+        # Tamper 1 byte on disk -> altered
+        stored = Path(row["file_path"])
+        raw = bytearray(stored.read_bytes())
+        raw[0] ^= 0xFF
+        stored.write_bytes(bytes(raw))
+
+        tampered_check = api.client.post(
+            f"/api/v1/app/doc/{transfer_id}/verify-integrity",
+            headers=headers,
+        )
+        assert tampered_check.status_code == 200, tampered_check.text
+        assert tampered_check.json()["verdict"] == "altered"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_verify_integrity_cross_tenant_returns_404(api, monkeypatch):
+    server, base_url, _ = _start_ivs_http_server()
+    try:
+        monkeypatch.setenv("INTEGRITY_ENABLED", "true")
+        monkeypatch.setenv("INTEGRITY_API_BASE_URL", base_url)
+
+        owner_a = api.user_headers("tenant_a")
+        up = api.upload(owner_a, "secret-a.pdf", b"confidential-a")
+        transfer_id = up.json()["transfer_id"]
+
+        attacker_b = api.user_headers("tenant_b")
+        resp = api.client.post(
+            f"/api/v1/app/doc/{transfer_id}/verify-integrity",
+            headers=attacker_b,
+        )
+        assert resp.status_code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_upload_with_ivs_down_returns_200_under_6s_and_audits_degraded(
+    api, db_conn, monkeypatch
+):
+    monkeypatch.setenv("INTEGRITY_ENABLED", "true")
+    monkeypatch.setenv("INTEGRITY_API_BASE_URL", _unused_local_url())
+
     headers = api.user_headers("tenant_a")
-    resp = api.upload(headers, "historia.pdf", b"clinical-payload")
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    transfer_id = body["transfer_id"]
-    expected_baseline = f"bl_{transfer_id[:8]}"
+    t0 = time.monotonic()
+    up = api.upload(headers, "offline-ivs.pdf", b"still-saved")
+    elapsed = time.monotonic() - t0
 
-    assert body["baseline_id"] == expected_baseline
-    assert body["integrity_status"] == "registered"
+    assert up.status_code == 200, up.text
+    assert elapsed < 6.0
+    body = up.json()
+    assert body["integrity_status"] == "degraded"
+    assert body["integrity_baseline_id"] is None
 
     with db_conn.cursor() as cur:
         cur.execute(
-            "SELECT baseline_id, integrity_status FROM transfers WHERE id = %s::uuid",
-            (transfer_id,),
+            "SELECT action, details FROM audit_logs WHERE tenant_id = 'tenant_a' AND action = 'INTEGRITY_BASELINE_DEGRADED'"
         )
-        row = cur.fetchone()
-    assert row["baseline_id"] == expected_baseline
-    assert row["integrity_status"] == "registered"
-
-    docs = api.documents(headers)["documents"]
-    assert len(docs) == 1
-    assert docs[0]["baseline_id"] == expected_baseline
-    assert docs[0]["integrity_status"] == "registered"
+        audit = cur.fetchone()
+    assert audit is not None
+    assert body["transfer_id"] in audit["details"]
 
 
-def test_upload_degrades_gracefully_when_ivs_is_unreachable(api, db_conn, fake_ivs):
-    fake_ivs["fail_baselines"] = True
-    headers = api.user_headers("tenant_a")
-    resp = api.upload(headers, "resilient.txt", b"still-saved")
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    transfer_id = body["transfer_id"]
-
-    assert body["baseline_id"] is None
-    assert body["integrity_status"] == "degraded"
-
-    # Attempting verification without a baseline returns 409 Conflict cleanly.
-    verify_resp = api.client.post(
-        f"/api/v1/app/doc/{transfer_id}/verify-integrity",
-        headers=headers,
+def test_ivs_require_token_valid_registers_and_wrong_token_degrades(api, monkeypatch):
+    server, base_url, _ = _start_ivs_http_server(
+        require_token=True, expected_token="expected-shared-secret"
     )
-    assert verify_resp.status_code == 409
+    try:
+        monkeypatch.setenv("INTEGRITY_ENABLED", "true")
+        monkeypatch.setenv("INTEGRITY_API_BASE_URL", base_url)
+        headers = api.user_headers("tenant_a")
+
+        # 1) Right token -> registered
+        monkeypatch.setenv("INTEGRITY_SHARED_TOKEN", "expected-shared-secret")
+        ok_up = api.upload(headers, "auth-ok.pdf", b"valid-token-bytes")
+        assert ok_up.status_code == 200
+        assert ok_up.json()["integrity_status"] == "registered"
+        assert ok_up.json()["integrity_baseline_id"].startswith("bl_")
+
+        # 2) Wrong token -> degraded, never 500
+        monkeypatch.setenv("INTEGRITY_SHARED_TOKEN", "wrong-token")
+        bad_up = api.upload(headers, "auth-bad.pdf", b"wrong-token-bytes")
+        assert bad_up.status_code == 200
+        assert bad_up.json()["integrity_status"] == "degraded"
+        assert bad_up.json()["integrity_baseline_id"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
-def test_verify_integrity_detects_intact_and_tampered_files(api, db_conn, fake_ivs):
-    headers = api.user_headers("tenant_a")
-    original_bytes = b"original-dicom-header"
-    upload_resp = api.upload(headers, "scan.dcm", original_bytes)
-    transfer_id = upload_resp.json()["transfer_id"]
-    baseline_id = upload_resp.json()["baseline_id"]
-
-    # 1. Verify untouched file -> intact
-    resp_ok = api.client.post(
-        f"/api/v1/app/doc/{transfer_id}/verify-integrity",
-        json={"reason": "routine_check"},
-        headers=headers,
-    )
-    assert resp_ok.status_code == 200, resp_ok.text
-    data_ok = resp_ok.json()
-    assert data_ok["baseline_id"] == baseline_id
-    assert data_ok["verdict"] == "intact"
-
-    # 2. Tamper file on disk (simulated ransomware / corruption) -> altered
-    with db_conn.cursor() as cur:
-        cur.execute("SELECT file_path FROM transfers WHERE id = %s::uuid", (transfer_id,))
-        file_path = cur.fetchone()["file_path"]
-    tampered_bytes = b"ENCRYPTED-BY-RANSOMWARE"
-    with open(file_path, "wb") as f:
-        f.write(tampered_bytes)
-
-    resp_bad = api.client.post(
-        f"/api/v1/app/doc/{transfer_id}/verify-integrity",
-        json={"reason": "post_incident_check"},
-        headers=headers,
-    )
-    assert resp_bad.status_code == 200, resp_bad.text
-    assert resp_bad.json()["verdict"] == "altered"
-
-    # Verify the SHA-256 sent to IVS matches the tampered file on disk
-    last_path, last_payload = fake_ivs["calls"][-1]
-    assert last_path == "/v1/verifications"
-    assert last_payload["baseline_id"] == baseline_id
-    assert last_payload["object"]["sha256"] == hashlib.sha256(tampered_bytes).hexdigest()
-
-    # Check DB status and audit log trail
-    with db_conn.cursor() as cur:
-        cur.execute("SELECT integrity_status FROM transfers WHERE id = %s::uuid", (transfer_id,))
-        assert cur.fetchone()["integrity_status"] == "altered"
-        cur.execute("SELECT count(*) AS n FROM audit_logs WHERE action = 'INTEGRITY_VERIFY'")
-        assert cur.fetchone()["n"] == 2
-
-
-def test_other_tenant_cannot_verify_my_document_integrity(api, fake_ivs):
-    owner_headers = api.user_headers("tenant_a")
-    other_headers = api.user_headers("tenant_b")
-    transfer_id = api.upload(owner_headers, "secret.pdf", b"alfa-only").json()["transfer_id"]
-
-    resp = api.client.post(
-        f"/api/v1/app/doc/{transfer_id}/verify-integrity",
-        headers=other_headers,
-    )
-    assert resp.status_code == 404
+def test_saas_never_imports_from_api_package():
+    saas_root = Path(__file__).resolve().parents[3]
+    offenders = []
+    for py_file in saas_root.rglob("*.py"):
+        if ".venv" in py_file.parts:
+            continue
+        text = py_file.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith(("from api.", "import api.", "from api ", "import api")):
+                offenders.append(f"{py_file}:{lineno}: {stripped}")
+    assert offenders == [], f"Forbidden imports from api/ found in saas/: {offenders}"

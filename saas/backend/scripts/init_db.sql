@@ -38,14 +38,14 @@ CREATE TABLE IF NOT EXISTS transfers (
     file_size_bytes BIGINT DEFAULT 0,
     otp_code VARCHAR(6),
     otp_verified BOOLEAN DEFAULT FALSE,
-    baseline_id VARCHAR(128),
-    integrity_status VARCHAR(32) DEFAULT 'pending',
+    integrity_baseline_id VARCHAR(128),
+    integrity_status VARCHAR(32) DEFAULT 'disabled',
     expires_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-ALTER TABLE transfers ADD COLUMN IF NOT EXISTS baseline_id VARCHAR(128);
-ALTER TABLE transfers ADD COLUMN IF NOT EXISTS integrity_status VARCHAR(32) DEFAULT 'pending';
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS integrity_baseline_id VARCHAR(128);
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS integrity_status VARCHAR(32) DEFAULT 'disabled';
 
 -- 4. Audit trail (GDPR-oriented event log)
 CREATE TABLE IF NOT EXISTS audit_logs (
