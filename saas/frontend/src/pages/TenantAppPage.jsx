@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { getDocuments, uploadFile, deleteDocument } from '../api/client';
+import { getDocuments, uploadFile, deleteDocument, verifyDocumentIntegrity } from '../api/client';
 
 export default function TenantAppPage({ auth, onLogout }) {
   const [docs, setDocs] = useState([]);
@@ -15,6 +15,7 @@ export default function TenantAppPage({ auth, onLogout }) {
   const [generatedUrl, setGeneratedUrl] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const [verifyingId, setVerifyingId] = useState(null);
 
   const handleFetchDocs = async () => {
     setErrorMsg('');
@@ -47,7 +48,10 @@ export default function TenantAppPage({ auth, onLogout }) {
     try {
       const recipientToUse = isSendMode ? recipient.trim() : null;
       const res = await uploadFile(auth.access_token, docFile, docTitle, recipientToUse);
-      setStatusMsg(res.message);
+      const baselineNote = res.baseline_id
+        ? ` (Baseline IVS: ${res.baseline_id})`
+        : ` (Integridad: ${res.integrity_status || 'degraded'})`;
+      setStatusMsg(`${res.message}${baselineNote}`);
       if (res.download_url) {
         setGeneratedUrl(res.download_url);
       }
@@ -60,6 +64,25 @@ export default function TenantAppPage({ auth, onLogout }) {
       setErrorMsg(err.message);
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleVerifyIntegrity = async (docId, title) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    setVerifyingId(docId);
+    try {
+      const res = await verifyDocumentIntegrity(auth.access_token, docId);
+      if (res.verdict === 'altered' || res.verdict === 'encrypted_or_unreadable') {
+        setErrorMsg(`ALERTA DE INTEGRIDAD en "${title}": veredicto = ${res.verdict} (Baseline ${res.baseline_id})`);
+      } else {
+        setStatusMsg(`Verificación IVS para "${title}": veredicto = ${res.verdict} (Baseline ${res.baseline_id})`);
+      }
+      handleFetchDocs();
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setVerifyingId(null);
     }
   };
 
@@ -82,6 +105,19 @@ export default function TenantAppPage({ auth, onLogout }) {
     const sizes = ['B', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+  };
+
+  const getIntegrityBadgeStyle = (status) => {
+    if (status === 'intact' || status === 'registered') {
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    }
+    if (status === 'altered' || status === 'encrypted_or_unreadable') {
+      return 'bg-red-50 text-red-700 border-red-200';
+    }
+    if (status === 'passthrough') {
+      return 'bg-sky-50 text-sky-700 border-sky-200';
+    }
+    return 'bg-amber-50 text-amber-700 border-amber-200';
   };
 
   return (
@@ -227,7 +263,7 @@ export default function TenantAppPage({ auth, onLogout }) {
               {docs.map((d) => (
                 <li key={d.id} className="py-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-sm text-gray-900">{d.title}</span>
                       <span className="text-[10px] font-mono bg-gray-100 text-gray-700 border border-gray-200 px-2 py-0.5 rounded">
                         {formatBytes(d.file_size_bytes)}
@@ -237,17 +273,30 @@ export default function TenantAppPage({ auth, onLogout }) {
                           {d.otp_verified ? 'Descargado (OTP OK)' : 'Pendiente OTP'}
                         </span>
                       )}
+                      <span className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded border ${getIntegrityBadgeStyle(d.integrity_status)}`}>
+                        IVS: {d.integrity_status || 'pending'}{d.baseline_id ? ` (${d.baseline_id})` : ''}
+                      </span>
                     </div>
                     <p className="text-xs text-gray-600 mt-1">
                       Emisor: <code className="text-gray-800">{d.sender}</code> &rarr; Destino: <code className="text-gray-800">{d.recipient || 'Guardado personal'}</code>
                     </p>
                   </div>
-                  <button
-                    onClick={() => handleDelete(d.id, d.title)}
-                    className="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs px-3 py-1.5 rounded-lg transition"
-                  >
-                    Eliminar
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => handleVerifyIntegrity(d.id, d.title)}
+                      disabled={verifyingId === d.id || !d.baseline_id}
+                      title={!d.baseline_id ? 'Sin baseline registrada (modo degradado)' : 'Verificar integridad contra baseline IVS'}
+                      className="bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-700 border border-sky-200 text-xs font-medium px-3 py-1.5 rounded-lg transition"
+                    >
+                      {verifyingId === d.id ? 'Verificando...' : 'Verificar integridad'}
+                    </button>
+                    <button
+                      onClick={() => handleDelete(d.id, d.title)}
+                      className="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs px-3 py-1.5 rounded-lg transition"
+                    >
+                      Eliminar
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
