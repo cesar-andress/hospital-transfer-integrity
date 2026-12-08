@@ -7,12 +7,6 @@ import LoginPage from './pages/LoginPage';
 import MonitorPage from './pages/MonitorPage';
 import TenantAppPage from './pages/TenantAppPage';
 
-const isTenantMember = (auth) =>
-  Boolean(auth?.access_token) && (auth.role === 'user' || auth.role === 'owner');
-
-const isAdminUser = (auth) =>
-  Boolean(auth?.access_token) && auth.role === 'admin';
-
 /**
  * Root SPA: session in localStorage, role-based routes.
  * Public OTP download must be registered before the catch-all redirect.
@@ -70,10 +64,8 @@ export default function App() {
         <Route
           path="/login"
           element={
-            isAdminUser(auth) ? (
-              <Navigate to="/admin" replace />
-            ) : isTenantMember(auth) ? (
-              <Navigate to="/tenant" replace />
+            auth ? (
+              <Navigate to={auth.role === 'admin' ? '/admin' : '/tenant'} replace />
             ) : (
               <LoginPage onLoginSuccess={handleLoginSuccess} />
             )
@@ -83,7 +75,7 @@ export default function App() {
         <Route
           path="/admin"
           element={
-            isAdminUser(auth) ? (
+            auth?.role === 'admin' ? (
               <AdminPanelPage
                 auth={auth}
                 setSelectedTenantForMonitor={handleSelectTenantForMonitor}
@@ -98,7 +90,7 @@ export default function App() {
         <Route
           path="/admin/monitor"
           element={
-            isAdminUser(auth) ? (
+            auth?.role === 'admin' ? (
               <MonitorPage selectedTenant={selectedTenantForMonitor} auth={auth} />
             ) : (
               <Navigate to="/login" replace />
@@ -109,7 +101,7 @@ export default function App() {
         <Route
           path="/tenant"
           element={
-            isTenantMember(auth) ? (
+            auth?.role === 'user' ? (
               <TenantAppPage auth={auth} onLogout={handleLogout} />
             ) : (
               <Navigate to="/login" replace />
@@ -123,10 +115,8 @@ export default function App() {
         <Route
           path="*"
           element={
-            isAdminUser(auth) ? (
-              <Navigate to="/admin" replace />
-            ) : isTenantMember(auth) ? (
-              <Navigate to="/tenant" replace />
+            auth ? (
+              <Navigate to={auth.role === 'admin' ? '/admin' : '/tenant'} replace />
             ) : (
               <Navigate to="/login" replace />
             )
