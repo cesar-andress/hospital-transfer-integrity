@@ -1,4 +1,4 @@
-"""SuperAdmin routes: list / create / delete tenants and purge storage."""
+"""SuperAdmin routes: list / create / delete tenants and manage tenant users."""
 
 import os
 import re
@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from app.auth.middleware import get_current_tenant_user
 from app.database import STORAGE_BASE_PATH, get_db, log_audit
 from app.models.tenants import TenantCreate
+from app.routers.users_router import TenantUserCreateRequest, create_user_for_tenant
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin"])
 
@@ -133,6 +134,82 @@ def create_tenant(
     )
 
     return {"status": "OK", "message": "Tenant created successfully", "tenant": new_tenant}
+
+
+@router.get("/tenants/{tenant_id}/users")
+def list_tenant_users_admin(
+    tenant_id: str,
+    admin: dict = Depends(verify_superadmin),
+    conn=Depends(get_db),
+):
+    """SuperAdmin: list users registered under a specific tenant."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT tenant_id, max_accounts FROM tenants WHERE tenant_id = %s",
+            (tenant_id,),
+        )
+        tenant = cur.fetchone()
+        if not tenant:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+
+        cur.execute(
+            "SELECT id, tenant_id, email, name, role FROM users WHERE tenant_id = %s ORDER BY id ASC",
+            (tenant_id,),
+        )
+        users = cur.fetchall()
+
+    return {
+        "tenant_id": tenant_id,
+        "used_accounts": len(users),
+        "max_accounts": tenant["max_accounts"],
+        "users": users,
+    }
+
+
+@router.post("/tenants/{tenant_id}/users", status_code=status.HTTP_201_CREATED)
+def add_tenant_user_admin(
+    tenant_id: str,
+    payload: TenantUserCreateRequest,
+    request: Request,
+    admin: dict = Depends(verify_superadmin),
+    conn=Depends(get_db),
+):
+    """SuperAdmin: add a user to a tenant while enforcing max_accounts."""
+    try:
+        created = create_user_for_tenant(
+            conn,
+            tenant_id=tenant_id,
+            email=payload.email,
+            name=payload.name,
+            password=payload.password,
+        )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error creating tenant user: {exc}",
+        )
+
+    client_ip = request.client.host if request.client else None
+    log_audit(
+        conn,
+        tenant_id,
+        admin.get("sub"),
+        "ADMIN_USER_CREATED",
+        created["email"],
+        client_ip,
+        f"Admin added user '{created['email']}' to '{tenant_id}'",
+    )
+
+    return {
+        "status": "OK",
+        "message": f"User '{created['email']}' added to tenant '{tenant_id}'.",
+        "user": created,
+    }
 
 
 @router.delete("/tenants/{tenant_id}")

@@ -101,8 +101,7 @@ def test_check_company_reports_existing_and_unknown_companies(api):
     assert unknown == {"exists": False}
 
 
-# ---- Spec gaps -------------------------------------------------------------- #
-@pytest.mark.xfail(reason="no endpoint to add users to a tenant yet; max_accounts is never enforced")
+# ---- Multi-user account limits & colleague invitations (D3) ----------------- #
 def test_tenant_cannot_exceed_max_accounts(api):
     api.create_tenant("tiny", max_accounts=2)
     admin = api.admin_headers()
@@ -118,11 +117,42 @@ def test_tenant_cannot_exceed_max_accounts(api):
     assert statuses[1] in (403, 409, 422), "third account exceeds max_accounts=2"
 
 
-@pytest.mark.xfail(reason="tenant owner cannot invite colleagues yet (no /app/users endpoint)")
 def test_tenant_owner_can_invite_a_colleague_into_the_same_vm(api):
     owner = api.user_headers("tenant_a")
     resp = api.client.post("/api/v1/app/users", json={"email": "new@alfa.com", "name": "New"}, headers=owner)
     assert resp.status_code == 201
+    created = resp.json()["user"]
+    assert created["email"] == "new@alfa.com"
+    assert created["generated_password"]
+
+    # Invited colleague can log in and sees the same tenant workspace
+    colleague = api.user_headers("tenant_a", "new@alfa.com", created["generated_password"])
+    api.upload(owner, "team-plan.pdf", b"shared-content")
+    docs = api.documents(colleague)["documents"]
+    assert [d["title"] for d in docs] == ["team-plan.pdf"]
+
+
+def test_colleague_invitation_enforces_max_accounts(api):
+    api.create_tenant("smallorg", max_accounts=2)
+    owner = api.user_headers("smallorg", "owner@smallorg.test", "pw-12345")
+
+    ok_resp = api.client.post(
+        "/api/v1/app/users",
+        json={"email": "colleague1@smallorg.test", "name": "Colleague 1"},
+        headers=owner,
+    )
+    assert ok_resp.status_code == 201
+
+    over_resp = api.client.post(
+        "/api/v1/app/users",
+        json={"email": "colleague2@smallorg.test", "name": "Colleague 2"},
+        headers=owner,
+    )
+    assert over_resp.status_code == 409
+
+    listing = api.client.get("/api/v1/app/users", headers=owner).json()
+    assert listing["used_accounts"] == 2
+    assert listing["max_accounts"] == 2
 
 
 @pytest.mark.xfail(reason="WooCommerce webhook is unauthenticated (demo); needs HMAC X-WC-Webhook-Signature")
