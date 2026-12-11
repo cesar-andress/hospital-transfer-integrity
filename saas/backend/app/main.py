@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.config import settings
-from app.routers import auth_router, doc_router, admin_router, webhook_router
+from app.routers import auth_router, doc_router, admin_router, webhook_router, users_router
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -24,6 +24,7 @@ app.add_middleware(
 
 app.include_router(auth_router.router)
 app.include_router(doc_router.router)
+app.include_router(users_router.router)
 app.include_router(admin_router.router)
 app.include_router(webhook_router.router)
 

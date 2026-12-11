@@ -1,10 +1,23 @@
 import React, { useState, useEffect } from 'react';
-import { getDocuments, uploadFile, deleteDocument } from '../api/client';
+import {
+  getDocuments,
+  uploadFile,
+  deleteDocument,
+  getTenantUsers,
+  inviteTenantUser,
+} from '../api/client';
 
 export default function TenantAppPage({ auth, onLogout }) {
   const [docs, setDocs] = useState([]);
   const [quotaRemaining, setQuotaRemaining] = useState(null);
   const [currentUserEmail, setCurrentUserEmail] = useState(auth?.sub || auth?.email || '');
+
+  const [teamUsers, setTeamUsers] = useState([]);
+  const [maxAccounts, setMaxAccounts] = useState(null);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteName, setInviteName] = useState('');
+  const [invitePassword, setInvitePassword] = useState('');
+  const [isInviting, setIsInviting] = useState(false);
 
   const [docTitle, setDocTitle] = useState('');
   const [isSendMode, setIsSendMode] = useState(true);
@@ -28,8 +41,19 @@ export default function TenantAppPage({ auth, onLogout }) {
     }
   };
 
+  const handleFetchTeam = async () => {
+    try {
+      const res = await getTenantUsers(auth.access_token);
+      setTeamUsers(res.users || []);
+      setMaxAccounts(res.max_accounts ?? null);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
   useEffect(() => {
     handleFetchDocs();
+    handleFetchTeam();
   }, [auth]);
 
   const handleSaveOrSend = async (e) => {
@@ -63,6 +87,42 @@ export default function TenantAppPage({ auth, onLogout }) {
     }
   };
 
+  const handleInviteColleague = async (e) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    setGeneratedUrl('');
+
+    if (!inviteEmail.trim()) {
+      setErrorMsg('Introduce el email del compañero a invitar.');
+      return;
+    }
+
+    setIsInviting(true);
+    try {
+      const payload = {
+        email: inviteEmail.trim(),
+        name: inviteName.trim() || null,
+        password: invitePassword.trim() || null,
+      };
+      const res = await inviteTenantUser(auth.access_token, payload);
+      const genPass = res?.user?.generated_password;
+      setStatusMsg(
+        genPass
+          ? `${res.message} Contraseña temporal asignada: ${genPass}`
+          : res.message
+      );
+      setInviteEmail('');
+      setInviteName('');
+      setInvitePassword('');
+      handleFetchTeam();
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setIsInviting(false);
+    }
+  };
+
   const handleDelete = async (docId, title) => {
     if (!window.confirm(`¿Seguro que deseas eliminar "${title}" de la MV?`)) return;
     setErrorMsg('');
@@ -83,6 +143,8 @@ export default function TenantAppPage({ auth, onLogout }) {
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
   };
+
+  const accountsFull = maxAccounts !== null && teamUsers.length >= maxAccounts;
 
   return (
     <div className="min-h-screen bg-gray-50 text-gray-900 font-sans antialiased py-8 px-4 sm:px-6 lg:px-8">
@@ -252,6 +314,77 @@ export default function TenantAppPage({ auth, onLogout }) {
               ))}
             </ul>
           )}
+        </section>
+
+        <section className="bg-white border border-gray-200 rounded-2xl shadow-sm p-6 space-y-5">
+          <div className="flex flex-wrap justify-between items-center gap-3 border-b border-gray-200 pb-4">
+            <div>
+              <h2 className="text-sm font-bold text-gray-800 uppercase tracking-wider">
+                Equipo de la Organización (Cuentas en MV)
+              </h2>
+              <p className="text-xs text-gray-600 mt-0.5">
+                Cuentas activas:{' '}
+                <strong className={accountsFull ? 'text-red-700' : 'text-teal-700'}>
+                  {teamUsers.length} / {maxAccounts !== null ? maxAccounts : '...'}
+                </strong>
+              </p>
+            </div>
+            <button
+              onClick={handleFetchTeam}
+              className="bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-300 font-medium px-3 py-1.5 rounded-xl text-xs transition"
+            >
+              Actualizar equipo
+            </button>
+          </div>
+
+          <ul className="divide-y divide-gray-100">
+            {teamUsers.map((u) => (
+              <li key={u.id} className="py-2.5 flex justify-between items-center text-xs">
+                <div>
+                  <span className="font-semibold text-gray-900">{u.name || u.email}</span>
+                  <span className="ml-2 font-mono text-gray-600">{u.email}</span>
+                </div>
+                <span className="text-[10px] font-mono uppercase bg-gray-100 text-gray-700 border border-gray-200 px-2 py-0.5 rounded">
+                  {u.role}
+                </span>
+              </li>
+            ))}
+          </ul>
+
+          <form onSubmit={handleInviteColleague} className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2">
+            <input
+              type="email"
+              value={inviteEmail}
+              onChange={(e) => setInviteEmail(e.target.value)}
+              placeholder="companero@hospital.org"
+              required
+              disabled={accountsFull || isInviting}
+              className="px-3 py-2 rounded-xl border border-gray-200 bg-gray-50 text-gray-900 text-xs focus:ring-1 focus:ring-teal-600 focus:outline-none disabled:opacity-50"
+            />
+            <input
+              type="text"
+              value={inviteName}
+              onChange={(e) => setInviteName(e.target.value)}
+              placeholder="Nombre (opcional)"
+              disabled={accountsFull || isInviting}
+              className="px-3 py-2 rounded-xl border border-gray-200 bg-gray-50 text-gray-900 text-xs focus:ring-1 focus:ring-teal-600 focus:outline-none disabled:opacity-50"
+            />
+            <input
+              type="password"
+              value={invitePassword}
+              onChange={(e) => setInvitePassword(e.target.value)}
+              placeholder="Contraseña (opcional)"
+              disabled={accountsFull || isInviting}
+              className="px-3 py-2 rounded-xl border border-gray-200 bg-gray-50 text-gray-900 text-xs focus:ring-1 focus:ring-teal-600 focus:outline-none disabled:opacity-50"
+            />
+            <button
+              type="submit"
+              disabled={accountsFull || isInviting}
+              className="bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white font-semibold py-2 px-4 rounded-xl text-xs transition"
+            >
+              {accountsFull ? 'Límite alcanzado' : isInviting ? 'Invitando...' : 'Invitar compañero'}
+            </button>
+          </form>
         </section>
 
       </div>

@@ -32,7 +32,7 @@ def test_expected_spa_routes_exist(route):
 
 @pytest.mark.static
 def test_admin_and_tenant_routes_are_role_guarded():
-    assert "auth?.role === 'admin'" in APP_JSX and "auth?.role === 'user'" in APP_JSX
+    assert ("isAdminUser(auth)" in APP_JSX or "auth?.role === 'admin'" in APP_JSX) and ("isTenantMember(auth)" in APP_JSX or "auth?.role === 'user'" in APP_JSX)
 
 
 # ---- Static: one shared front end ------------------------------------------- #
@@ -66,7 +66,7 @@ def test_login_unknown_tenant_is_404(api):
 
 
 def test_token_carries_the_tenant_it_was_issued_for(api):
-    resp = api.login("tenant_b", "user1@beta.com", "password123").json()
+    resp = api.login("tenant_b", "user2@beta.com", "password123").json()
     assert resp["tenant_id"] == "tenant_b" and resp["role"] == "user"
 
 

@@ -116,6 +116,34 @@ export async function deleteDocument(token, transferId) {
   return await response.json();
 }
 
+/** Tenant workspace: list users sharing the organization VM. */
+export async function getTenantUsers(token) {
+  const response = await fetch(`${API_BASE_URL}/app/users`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Failed to fetch organization users'));
+  }
+  return await response.json();
+}
+
+/** Tenant workspace: invite a colleague into the same organization VM. */
+export async function inviteTenantUser(token, userData) {
+  const response = await fetch(`${API_BASE_URL}/app/users`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(userData),
+  });
+  if (!response.ok) {
+    throw new Error(await readError(response, 'Failed to invite colleague'));
+  }
+  return await response.json();
+}
+
 /** Public: verify OTP and trigger a browser download of the blob. */
 export async function verifyOtpAndDownload(transferId, otpCode) {
   const response = await fetch(`${API_BASE_URL}/app/download/${transferId}/verify-otp`, {
