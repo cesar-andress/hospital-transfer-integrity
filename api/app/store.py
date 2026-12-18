@@ -171,6 +171,14 @@ class SqliteStore:
             self._conn.execute("DELETE FROM verifications")
             self._conn.commit()
 
+    def health(self) -> dict[str, Any]:
+        try:
+            with self._lock:
+                self._conn.execute("SELECT 1")
+            return {"store": "sqlite", "ok": True}
+        except Exception as exc:
+            return {"store": "sqlite", "ok": False, "error": str(exc)}
+
 
 class MemoryStore:
     """In-memory store kept for fast unit tests."""

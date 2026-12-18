@@ -25,7 +25,8 @@ from app.models import (
 from app.store import BaselineRecord, VerificationRecord, store
 
 CONTRACT = os.getenv("IVS_CONTRACT_VERSION", __contract_version__)
-REQUIRE_TOKEN = os.getenv("IVS_REQUIRE_TOKEN", "false").lower() in {"1", "true", "yes"}
+REQUIRE_TOKEN = os.getenv("IVS_REQUIRE_TOKEN", "false").lower() in {
+    "1", "true", "yes"}
 SHARED_TOKEN = os.getenv("IVS_SHARED_TOKEN", "")
 
 app = FastAPI(
@@ -43,12 +44,20 @@ def _check_token(x_integrity_token: str | None) -> None:
     if not REQUIRE_TOKEN:
         return
     if not SHARED_TOKEN or x_integrity_token != SHARED_TOKEN:
-        raise HTTPException(status_code=401, detail="invalid or missing X-Integrity-Token")
+        raise HTTPException(
+            status_code=401, detail="invalid or missing X-Integrity-Token")
 
 
 @app.get("/v1/health")
 def health():
-    return {"status": "ok", "service": "ivs", "contract_version": CONTRACT}
+    store_health = store.health()
+    return {
+        "status": "ok" if store_health.get("ok", False) else "degraded",
+        "service": "ivs",
+        "contract_version": CONTRACT,
+        "store": store_health.get("store"),
+        "store_ok": store_health.get("ok", False),
+    }
 
 
 @app.post("/v1/baselines", response_model=BaselineResponse)
@@ -64,7 +73,8 @@ def create_baseline(
         )
     sha = body.object.sha256
     if not is_sha256_hex(sha):
-        raise HTTPException(status_code=400, detail="object.sha256 must be a 64-char hex digest")
+        raise HTTPException(
+            status_code=400, detail="object.sha256 must be a 64-char hex digest")
     sha = normalize_sha256(sha)
     baseline_id = f"bl_{uuid4().hex[:16]}"
     record = BaselineRecord(
@@ -100,16 +110,19 @@ def verify(
         )
     sha = body.object.sha256
     if not is_sha256_hex(sha):
-        raise HTTPException(status_code=400, detail="object.sha256 must be a 64-char hex digest")
+        raise HTTPException(
+            status_code=400, detail="object.sha256 must be a 64-char hex digest")
     sha = normalize_sha256(sha)
 
     baseline = None
     if body.baseline_id:
         baseline = store.get_baseline(body.baseline_id)
         if baseline is None:
-            raise HTTPException(status_code=404, detail="baseline_id not found")
+            raise HTTPException(
+                status_code=404, detail="baseline_id not found")
         if baseline.tenant_id != body.tenant_id:
-            raise HTTPException(status_code=403, detail="baseline belongs to another tenant")
+            raise HTTPException(
+                status_code=403, detail="baseline belongs to another tenant")
     else:
         baseline = store.find_baseline(body.tenant_id, sha)
 
@@ -120,7 +133,8 @@ def verify(
         baseline_id = None
     elif baseline.sha256 == sha:
         verdict = "intact"
-        detail = {"hash_match": True, "signature_valid": None, "algorithm": baseline.algorithm}
+        detail = {"hash_match": True, "signature_valid": None,
+                  "algorithm": baseline.algorithm}
         baseline_id = baseline.baseline_id
     else:
         verdict = "altered"
@@ -159,7 +173,8 @@ def report(verification_id: str, x_integrity_token: str | None = Header(default=
     _check_token(x_integrity_token)
     rec = store.get_verification(verification_id)
     if rec is None:
-        raise HTTPException(status_code=404, detail="verification_id not found")
+        raise HTTPException(
+            status_code=404, detail="verification_id not found")
     summary = {
         "intact": "Object matches the registered baseline hash.",
         "altered": "Object hash differs from the registered baseline.",

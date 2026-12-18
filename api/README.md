@@ -43,6 +43,22 @@ Baseline and verifications are stored in SQLite, so they survive a process resta
 
 To wipe the store, stop the service and delete the file with `rm -f ivs.db`; it is recreated empty on the next start.
 
+## Run with Docker
+
+Build the image and run the container (serves on `:8090`):
+
+```bash
+docker build -t ivs ./api
+docker run -d --rm -p 8090:8090 --name ivs ivs
+curl -s http://localhost:8090/v1/health
+```
+
+The container runs as a **non-root** user (`ivs`) and stores the SQLite database at `/data/ivs.sqlite3` (set via `IVS_DB_PATH`). The image ships a `HEALTHCHECK` that polls `/v1/health` with Python (the slim image has no curl); `docker ps` shows the container as `healthy` within ~30 s.
+
+For the joint stack, `docker-compose.joint.yml` mounts a named volume `ivs-data` at `/data`, so baselines and verifications survive `docker compose down` + `up` (without `-v`):
+
+`/v1/health` also returns the active `store` (`sqlite`) and `store_ok` (whether the database answers).
+
 ## Authorship
 
 Student TFG: Alessa Renata Comparini Ceroni.  
