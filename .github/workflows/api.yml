@@ -1,0 +1,76 @@
+name: api
+
+on:
+  push:
+    paths:
+      - "api/**"
+      - "docs/contract/**"
+      - ".github/workflows/api.yml"
+  pull_request:
+    paths:
+      - "api/**"
+      - "docs/contract/**"
+      - ".github/workflows/api.yml"
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        working-directory: api
+        run: make install
+
+      - name: Run tests
+        working-directory: api
+        run: make test
+
+      - name: Build image
+        run: docker build -t ivs ./api
+
+      - name: Run container
+        run: docker run -d --rm -p 8090:8090 --name ivs ivs
+
+      - name: Check /v1/health responds
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8090/v1/health; then
+              echo ""
+              echo "IVS answered /v1/health"
+              ok=1
+              break
+            fi
+            echo "waiting for the IVS... ($i)"
+            sleep 2
+          done
+          if [ "${ok:-0}" != "1" ]; then
+            echo "IVS never answered /v1/health"
+            docker logs ivs || true
+            exit 1
+          fi
+
+      - name: Verify container HEALTHCHECK when present
+        run: |
+          if [ "$(docker inspect --format '{{if .State.Health}}yes{{else}}no{{end}}' ivs)" = "no" ]; then
+            echo "Image declares no HEALTHCHECK yet (A2 adds it); skipping."
+            exit 0
+          fi
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' ivs)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            [ "$status" = "unhealthy" ] && { docker logs ivs; exit 1; }
+            sleep 2
+          done
+          echo "HEALTHCHECK never reached healthy"
+          docker logs ivs
+          exit 1
+
+      - name: Stop container
+        if: always()
+        run: docker stop ivs || true
